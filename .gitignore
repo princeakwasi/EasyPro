@@ -1,0 +1,7 @@
+.build/
+*.app/
+*.dmg
+_backup_*/
+build_log.txt
+.DS_Store
+.claude/
