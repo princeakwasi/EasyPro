@@ -593,6 +593,8 @@ struct MainDashboardView: View {
     @State private var pendingScriptureDetection: ScriptureDetection? = nil
     @State private var scriptureHistory: [ScriptureDetection] = []
     @State private var lastFiredPhraseKey: String? = nil
+    // The words of every verse, worked out once per Bible so each quoted-verse search is quick.
+    @State private var verseWordsCache = VerseWordsCache()
     // Set after New/Open Schedule: what is on screen stays until the operator goes live.
     @State private var liveIsDetached = false
     // Manually opened via the (i) button — separate from whether listening is on, so the
@@ -1193,6 +1195,7 @@ struct MainDashboardView: View {
             updateLiveContent()
             bibleLibrary.loadInstalledFromDisk()
             bibleLibrary.loadLanguageDefaults()
+            Task { await bibleLibrary.installTwiBibles() }
             if selectedTranslationID == nil {
                 selectedTranslationID = bibleLibrary.installed.keys.sorted().first
             }
@@ -3186,8 +3189,11 @@ struct MainDashboardView: View {
         guard spokenWords.count >= 2 else { return [] }
 
         var scored: [(verse: BibleVerseRecord, score: Double)] = []
-        for verse in bible.verses {
-            let verseWords = significantWords(in: verse.text)
+        let cacheKey = "\(bible.translation.id)-\(bible.verses.count)"
+        if verseWordsCache.words[cacheKey] == nil {
+            verseWordsCache.words[cacheKey] = bible.verses.map { significantWords(in: $0.text) }
+        }
+        for (verse, verseWords) in zip(bible.verses, verseWordsCache.words[cacheKey] ?? []) {
             guard !verseWords.isEmpty else { continue }
             let overlap = spokenWords.intersection(verseWords).count
             guard overlap > 0 else { continue }
@@ -3200,7 +3206,7 @@ struct MainDashboardView: View {
     }
 
     // The contextual-search fallback for when no explicit reference was recognized at all —
-    // fires ~1.2s after the pastor stops talking (see SpeechScriptureListener.onUtteranceSettled).
+    // fires ~0.6s after the pastor stops talking (see SpeechScriptureListener.onUtteranceSettled).
     private func handleUtteranceSettled(_ text: String) {
         guard !showingPronunciationTraining else { return }
         guard let translationID = activeScriptureTranslationID, let bible = bibleLibrary.installed[translationID] else { return }
@@ -4832,4 +4838,8 @@ struct BibleManagerView: View {
             }
         }
     }
+}
+
+final class VerseWordsCache {
+    var words: [String: [Set<String>]] = [:]
 }

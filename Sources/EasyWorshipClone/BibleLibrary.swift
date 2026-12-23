@@ -109,6 +109,11 @@ private let vplBookNames: [(code: String, name: String)] = [
     ("REV", "Revelation")
 ]
 
+// eBible.org spells some book codes differently from the ones the app (and voice detection) uses.
+private let vplCodeAliases: [String: String] = [
+    "SOL": "SNG", "EZE": "EZK", "JOE": "JOL", "NAH": "NAM", "MAR": "MRK", "JOH": "JHN",
+    "PHI": "PHP", "JAM": "JAS", "1JO": "1JN", "2JO": "2JN", "3JO": "3JN"
+]
 private let vplBookNameLookup: [String: String] = Dictionary(uniqueKeysWithValues: vplBookNames.map { ($0.code, $0.name) })
 private let vplBookOrderLookup: [String: Int] = Dictionary(uniqueKeysWithValues: vplBookNames.enumerated().map { ($1.code, $0) })
 
@@ -230,7 +235,8 @@ final class BibleLibrary: ObservableObject {
             for file in files where file.pathExtension == "json" {
                 guard let data = try? Data(contentsOf: file),
                       let bible = try? bibleJSONDecoder.decode(DownloadedBible.self, from: data) else { continue }
-                installed[bible.translation.identifier] = bible
+                // Also repairs Bibles downloaded before the book codes were translated.
+                installed[bible.translation.identifier] = standardisingBookCodes(bible)
             }
         }
 
@@ -239,6 +245,33 @@ final class BibleLibrary: ObservableObject {
                   let data = try? Data(contentsOf: url),
                   let bible = try? bibleJSONDecoder.decode(DownloadedBible.self, from: data) else { continue }
             installed[identifier] = bible
+        }
+    }
+
+    private func standardisingBookCodes(_ bible: DownloadedBible) -> DownloadedBible {
+        guard bible.translation.identifier.hasPrefix("ebible-"),
+              bible.books.contains(where: { vplCodeAliases[$0.id] != nil }) else { return bible }
+        let books = bible.books.map { book -> BibleBook in
+            guard let code = vplCodeAliases[book.id] else { return book }
+            return BibleBook(id: code, name: vplBookNameLookup[code] ?? code)
+        }
+        let verses = bible.verses.map { verse -> BibleVerseRecord in
+            guard let code = vplCodeAliases[verse.bookId] else { return verse }
+            return BibleVerseRecord(book: vplBookNameLookup[code] ?? code, bookId: code, chapter: verse.chapter, verse: verse.verse, text: verse.text)
+        }
+        let order = { (id: String) in vplBookOrderLookup[id] ?? 999 }
+        return DownloadedBible(
+            translation: bible.translation,
+            books: books.sorted { order($0.id) < order($1.id) },
+            verses: verses.sorted { (order($0.bookId), $0.chapter, $0.verse) < (order($1.bookId), $1.chapter, $1.verse) }
+        )
+    }
+
+    // Akuapem and Asante Twi are fetched once, so they're there without visiting the Bible list.
+    func installTwiBibles() async {
+        for translation in ghanaianEBibleCatalog
+        where ["ebible-twi", "ebible-twiasante"].contains(translation.identifier) && installed[translation.identifier] == nil {
+            await download(translation)
         }
     }
 
@@ -411,7 +444,7 @@ final class BibleLibrary: ObservableObject {
                 guard !trimmed.isEmpty else { continue }
                 let parts = trimmed.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
                 guard parts.count == 3 else { continue }
-                let code = String(parts[0])
+                let code = vplCodeAliases[String(parts[0])] ?? String(parts[0])
                 let ref = parts[1]
                 let text = String(parts[2])
 

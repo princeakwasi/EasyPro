@@ -31,7 +31,7 @@ final class SpeechScriptureListener: ObservableObject {
     var learnedPhrases: [String: String] = [:]
 
     var onReferenceRecognized: ((SpokenReference) -> Void)?
-    // Fired ~1.2s after the transcript stops changing, with the full text so far — the hook
+    // Fired ~0.6s after the transcript stops changing, with the full text so far — the hook
     // for contextual/phrase-based Scripture search (no explicit reference recognized), which
     // needs a settled utterance rather than a firehose of partial-result updates.
     var onUtteranceSettled: ((String) -> Void)?
@@ -344,7 +344,19 @@ final class SpeechScriptureListener: ObservableObject {
 
     private static func normalize(_ text: String) -> String {
         var normalized = text.lowercased()
-        for word in ["chapter", "verses", "verse"] {
+        // The recognizer often writes "1st Corinthians", "one John" or "23rd Psalm".
+        normalized = normalized.replacingOccurrences(of: "\\b(\\d+)(st|nd|rd|th)\\b", with: "$1", options: .regularExpression)
+        for (word, digit) in [("one", "1"), ("two", "2"), ("three", "3")] {
+            normalized = normalized.replacingOccurrences(of: "\\b\(word) (?=(samuel|kings|chronicles|corinthians|thessalonians|timothy|peter|john)\\b)", with: "\(digit) ", options: .regularExpression)
+        }
+        // Number mishearings, fixed only right after "chapter" or "verse" so ordinary speech is left alone.
+        for (heard, digit) in [("won", "1"), ("to", "2"), ("too", "2"), ("for", "4"), ("fore", "4"), ("ate", "8")] {
+            normalized = normalized.replacingOccurrences(of: "\\b(chapter|verse) \(heard)\\b(?=\\s*($|[.,;:!?]|verse\\b))", with: "$1 \(digit)", options: .regularExpression)
+        }
+        // "Genesis is the one verse 4" means "Genesis 1 verse 4".
+        normalized = normalized.replacingOccurrences(of: "\\bis (the )?(?=(\\d+|one|two|three|four|five|six|seven|eight|nine|ten),? verses?\\b)", with: "", options: .regularExpression)
+        // "versus" is a common mishearing of "verse" and has to be removed before it.
+        for word in ["chapter", "versus", "verses", "verse"] {
             normalized = normalized.replacingOccurrences(of: word, with: " ")
         }
         for mark in [":", "-", ".", ",", ";", "!", "?"] {
@@ -570,14 +582,14 @@ final class SpeechScriptureListener: ObservableObject {
                         self.onUtteranceSettled?(text)
                     }
                     self.settleWorkItem = workItem
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: workItem)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: workItem)
                 }
                 if let error {
                     self.handleRecognitionError(error)
                 } else if result?.isFinal == true {
                     // The task is over even though nothing failed; start the next one.
                     self.teardownAudio(keepPendingUtterance: true)
-                    if self.desiredListening { self.scheduleRestart(after: 0.2) }
+                    if self.desiredListening { self.scheduleRestart(after: 0.05) }
                 }
             }
         }
@@ -594,7 +606,9 @@ final class SpeechScriptureListener: ObservableObject {
                 errorMessage = "Listening keeps failing: \(error.localizedDescription). Check that Dictation is on in System Settings > Keyboard."
             }
         }
-        scheduleRestart(after: failureCount >= 3 ? 5 : 1)
+        // After plain silence, start again at once so the next words aren't missed.
+        let silence = (error as NSError).code == 1110
+        scheduleRestart(after: failureCount >= 3 ? 5 : (silence ? 0.1 : 1))
     }
 
     func stop() {
