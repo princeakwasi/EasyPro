@@ -3,7 +3,7 @@
 Worship presentation app for macOS 14 or later, with voice detection of Bible references.
 
 ## Download
-Get the latest `EasyPro-1.0.dmg` from [Releases](../../releases/latest).
+[Download EasyPro for macOS](https://github.com/princeakwasi/EasyWorshipClone/raw/main/EasyPro-1.0.dmg)
 
 The app is not notarised by Apple. If macOS blocks it, open System Settings > Privacy & Security and choose "Open Anyway".
 

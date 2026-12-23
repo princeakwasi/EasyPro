@@ -1,6 +1,7 @@
 .build/
 *.app/
 *.dmg
+!EasyPro-1.0.dmg
 _backup_*/
 build_log.txt
 .DS_Store
