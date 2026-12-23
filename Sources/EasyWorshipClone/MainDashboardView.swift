@@ -593,6 +593,8 @@ struct MainDashboardView: View {
     @State private var pendingScriptureDetection: ScriptureDetection? = nil
     @State private var scriptureHistory: [ScriptureDetection] = []
     @State private var lastFiredPhraseKey: String? = nil
+    // Set after New/Open Schedule: what is on screen stays until the operator goes live.
+    @State private var liveIsDetached = false
     // Manually opened via the (i) button — separate from whether listening is on, so the
     // status/settings panel is never forced open just because the mic is running.
     @State private var showListeningInfo = false
@@ -766,7 +768,16 @@ struct MainDashboardView: View {
             }
 
             if let window = liveWindow {
-                window.setFrame(resolvedMainOutputScreen().frame, display: true)
+                let isSmall = window.styleMask.contains(.titled)
+                if isSmall == (NSScreen.screens.count > 1) {
+                    // A display was plugged in or unplugged: swap between the small
+                    // window and the full-screen output.
+                    window.close()
+                    liveWindow = nil
+                    openLiveOutputWindow()
+                } else if !isSmall {
+                    window.setFrame(resolvedMainOutputScreen().frame, display: true)
+                }
             } else {
                 openLiveOutputWindow()
             }
@@ -848,10 +859,12 @@ struct MainDashboardView: View {
         alert.addButton(withTitle: "New Schedule")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        liveIsDetached = true
         scheduleItems = []
         currentScheduleURL = nil
+        previewIndex = 0
+        liveIndex = 0
         updatePreviewContent()
-        updateLiveContent()
     }
 
     private func saveSchedule() {
@@ -991,6 +1004,9 @@ struct MainDashboardView: View {
             if merge {
                 scheduleItems.append(contentsOf: newItems)
             } else {
+                liveIsDetached = true
+                previewIndex = 0
+                liveIndex = 0
                 scheduleItems = newItems
                 currentScheduleURL = fileURL
                 lastPackFilesChoice = manifest.packed
@@ -1083,6 +1099,7 @@ struct MainDashboardView: View {
         liveCameraActive = false
         liveNDISourceName = nil
         liveIndex = newIndex
+        liveIsDetached = false
         updateLiveContent()
     }
 
@@ -1407,14 +1424,14 @@ struct MainDashboardView: View {
                 Button(action: toggleListening) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(speechListener.isListening ? Color.red : Color.gray)
+                            .fill(speechListener.wantsListening ? Color.red : Color.gray)
                             .frame(width: 8, height: 8)
-                        Image(systemName: speechListener.isListening ? "mic.fill" : "mic")
-                        Text(speechListener.isListening ? "LISTENING" : "LISTENING OFF")
+                        Image(systemName: speechListener.wantsListening ? "mic.fill" : "mic")
+                        Text(speechListener.wantsListening ? "LISTENING" : "LISTENING OFF")
                             .font(.caption).bold()
                     }
                 }
-                .tint(speechListener.isListening ? .red : .gray)
+                .tint(speechListener.wantsListening ? .red : .gray)
                 .buttonStyle(.borderedProminent)
                 .help("Click to turn AI Scripture listening on or off")
 
@@ -1438,6 +1455,8 @@ struct MainDashboardView: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 6) {
+                        AudioInputPicker(listener: speechListener)
+                        Divider()
                         if let error = speechListener.errorMessage {
                             Label(error, systemImage: "exclamationmark.triangle.fill")
                                 .foregroundColor(.red)
@@ -1566,6 +1585,7 @@ struct MainDashboardView: View {
     }
 
     private func goLive() {
+        liveIsDetached = false
         liveIndex = previewIndex
         liveContent = previewContent
         liveMedia = previewMedia
@@ -1590,7 +1610,7 @@ struct MainDashboardView: View {
     }
 
     private func toggleListening() {
-        if speechListener.isListening {
+        if speechListener.isListening || speechListener.wantsListening {
             speechListener.stop()
             return
         }
@@ -1663,6 +1683,7 @@ struct MainDashboardView: View {
     }
 
     private func updateLiveContent() {
+        guard !liveIsDetached else { return }
         guard allSlides.indices.contains(liveIndex) else { return }
         let pair = allSlides[liveIndex]
         liveContent = content(for: pair)
@@ -2003,7 +2024,10 @@ struct MainDashboardView: View {
 
         PresentationConverter.convertToSlideImages(fileURL: fileURL) { result in
             guard let idx = scheduleItems.firstIndex(where: { $0.id == itemID }) else { return }
-            guard case .success(let imageURLs) = result, !imageURLs.isEmpty else { return }
+            guard case .success(let imageURLs) = result, !imageURLs.isEmpty else {
+                showScheduleAlert("Couldn't Split the Presentation", "It was added as a single item. If PowerPoint is open, save your work, quit it, then choose Convert to Individual Slides.")
+                return
+            }
             let slides = imageURLs.enumerated().map { index, imageURL in
                 ScheduleSlide(title: "Slide \(index + 1)", content: "", mediaURL: imageURL, mediaKind: .image)
             }
@@ -2527,6 +2551,7 @@ struct MainDashboardView: View {
                     liveCameraActive = false
                     liveNDISourceName = nil
                     liveIndex = idx
+                    liveIsDetached = false
                     updateLiveContent()
                 }
             }
@@ -3115,11 +3140,12 @@ struct MainDashboardView: View {
         guard let verse = bible.verses.first(where: {
             $0.bookId == reference.bookCode && $0.chapter == reference.chapter && $0.verse == reference.verse
         }) else { return }
-        guard reference.isPresentationCue || forcePresent else { return }
+        let cued = reference.isPresentationCue || forcePresent
+        guard cued || !reference.isChapterOnly else { return }
 
         let detection = ScriptureDetection(
             verse: verse,
-            matchScore: 1.0,
+            matchScore: cued && !reference.isChapterOnly ? 1.0 : 0.9,
             sourceText: "\(reference.bookName) \(reference.chapter):\(reference.verse)",
             isExplicitReference: true
         )
@@ -3311,10 +3337,24 @@ struct MainDashboardView: View {
         try? data.write(to: resourceLibraryFileURL, options: .atomic)
     }
 
+    private func keepUnreadableCopy(of url: URL, named name: String) {
+        let copy = url.deletingPathExtension()
+            .appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970)).json")
+        let saved = (try? FileManager.default.copyItem(at: url, to: copy)) != nil
+        DispatchQueue.main.async {
+            showScheduleAlert("Couldn't Load Your Saved \(name.capitalized)",
+                              saved ? "A copy was kept as \(copy.lastPathComponent) in \(copy.deletingLastPathComponent().path)."
+                                    : "Quit now and back up \(url.path) before changing anything.")
+        }
+    }
+
     private func loadResourceItems() {
-        guard let data = try? Data(contentsOf: resourceLibraryFileURL),
-              let decoded = try? JSONDecoder().decode([ResourceItem].self, from: data),
-              !decoded.isEmpty else { return }
+        guard let data = try? Data(contentsOf: resourceLibraryFileURL) else { return }
+        guard let decoded = try? JSONDecoder().decode([ResourceItem].self, from: data) else {
+            keepUnreadableCopy(of: resourceLibraryFileURL, named: "resource library")
+            return
+        }
+        guard !decoded.isEmpty else { return }
         resourceItems = decoded
     }
 
@@ -3347,8 +3387,11 @@ struct MainDashboardView: View {
     }
 
     private func loadAppState() {
-        guard let data = try? Data(contentsOf: appStateFileURL),
-              let snapshot = try? JSONDecoder().decode(AppStateSnapshot.self, from: data) else { return }
+        guard let data = try? Data(contentsOf: appStateFileURL) else { return }
+        guard let snapshot = try? JSONDecoder().decode(AppStateSnapshot.self, from: data) else {
+            keepUnreadableCopy(of: appStateFileURL, named: "schedule")
+            return
+        }
         if !snapshot.scheduleItems.isEmpty {
             scheduleItems = snapshot.scheduleItems
         }
@@ -3763,6 +3806,7 @@ struct MainDashboardView: View {
             defer: false
         )
         window.title = title
+        window.isReleasedWhenClosed = false
         window.level = .floating
         window.isOpaque = true
         window.backgroundColor = .black
@@ -3781,14 +3825,38 @@ struct MainDashboardView: View {
         return window
     }
 
+    private func makeSmallOutputWindow(title: String) -> NSWindow {
+        let size = NSSize(width: 480, height: 270)
+        let visible = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let origin = NSPoint(x: visible.maxX - size.width - 20, y: visible.minY + 20)
+        let window = NSWindow(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.backgroundColor = .black
+        window.contentAspectRatio = size
+        return window
+    }
+
     private func openLiveOutputWindow() {
         if let window = liveWindow {
             window.makeKeyAndOrderFront(nil)
             return
         }
 
-        let screenRect = resolvedMainOutputScreen().frame
-        let window = makeOutputWindow(frame: screenRect, title: "EasyPro Live Output")
+        // With only one display, a full-screen output would cover the controls, so it
+        // opens as a small movable window in the bottom-right corner instead.
+        let window: NSWindow
+        if NSScreen.screens.count > 1 {
+            window = makeOutputWindow(frame: resolvedMainOutputScreen().frame, title: "EasyPro Live Output")
+        } else {
+            window = makeSmallOutputWindow(title: "EasyPro Live Output")
+        }
 
         let contentView = LiveOutputDisplayView(
             liveContent: $liveContent,
@@ -3803,8 +3871,13 @@ struct MainDashboardView: View {
             resourceItems: $resourceItems,
             logoResourceID: $logoResourceID
         )
-        window.contentView = NSHostingView(rootView: contentView)
-        window.makeKeyAndOrderFront(nil)
+        if window.styleMask.contains(.titled) {
+            window.contentView = NSHostingView(rootView: ScaledOutputPreview(content: contentView))
+            window.orderFront(nil)
+        } else {
+            window.contentView = NSHostingView(rootView: contentView)
+            window.makeKeyAndOrderFront(nil)
+        }
         liveWindow = window
     }
 
@@ -3834,6 +3907,22 @@ struct MainDashboardView: View {
         window.contentView = NSHostingView(rootView: contentView)
         window.makeKeyAndOrderFront(nil)
         foldbackWindow = window
+    }
+}
+
+// Lays the output out at projector size and shrinks it, so the small single-display
+// window shows the whole slide instead of cropping the large text.
+private struct ScaledOutputPreview<Content: View>: View {
+    let content: Content
+
+    var body: some View {
+        GeometryReader { geo in
+            content
+                .frame(width: 1920, height: 1080)
+                .scaleEffect(min(geo.size.width / 1920, geo.size.height / 1080))
+                .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .background(Color.black)
     }
 }
 

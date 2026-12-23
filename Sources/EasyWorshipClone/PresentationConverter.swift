@@ -84,6 +84,10 @@ enum PresentationConverter {
     // Accessibility access (System Settings > Privacy & Security > Accessibility) the first
     // time this runs — macOS prompts for that automatically.
     private static func convertViaPowerPointSync(fileURL: URL) throws -> [URL] {
+        // The script closes what it opens, so never drive a PowerPoint the operator is using.
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Powerpoint").isEmpty else {
+            throw ConversionError.powerPointExportFailed("PowerPoint is already open")
+        }
         let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workDir) }
@@ -118,9 +122,6 @@ enum PresentationConverter {
             end repeat
         end tell
         tell application "Microsoft PowerPoint"
-            try
-                close every document saving no
-            end try
             activate
             open POSIX file "\(filePath)"
         end tell
@@ -196,9 +197,9 @@ enum PresentationConverter {
         end tell
         tell application "Microsoft PowerPoint"
             try
-                close every document saving no
+                close active presentation saving no
             end try
-            quit
+            if (count of presentations) is 0 then quit
         end tell
         """
 
@@ -272,11 +273,15 @@ enum PresentationConverter {
             "--outdir", workDir.path,
             fileURL.path
         ]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
+        let watchdog = DispatchWorkItem {
+            if process.isRunning { process.terminate() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: watchdog)
         process.waitUntilExit()
+        watchdog.cancel()
 
         let pdfURL = workDir.appendingPathComponent(fileURL.deletingPathExtension().lastPathComponent + ".pdf")
         guard FileManager.default.fileExists(atPath: pdfURL.path), let pdfDocument = PDFDocument(url: pdfURL) else {

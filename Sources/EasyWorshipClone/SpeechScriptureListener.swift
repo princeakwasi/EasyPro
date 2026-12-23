@@ -1,6 +1,7 @@
 import Foundation
 import Speech
 import AVFoundation
+import AudioToolbox
 
 struct SpokenReference {
     let bookCode: String
@@ -12,6 +13,9 @@ struct SpokenReference {
     // reference said on its own with nothing else around it). Computed from the words
     // immediately surrounding the match — see isPresentationCue(precedingText:) below.
     let isPresentationCue: Bool
+    // True when only a chapter was said ("Psalm 23"). Shown from verse 1 in Preview,
+    // and never sent to Live without the operator's click.
+    var isChapterOnly: Bool = false
 }
 
 @MainActor
@@ -34,7 +38,30 @@ final class SpeechScriptureListener: ObservableObject {
     private var settleWorkItem: DispatchWorkItem?
 
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-    private let audioEngine = AVAudioEngine()
+    // A fresh engine per session, so a change of input device always takes effect.
+    private var audioEngine = AVAudioEngine()
+    // Bumped on every teardown; callbacks from an older session are ignored.
+    private var generation = 0
+    private var failureCount = 0
+    private var configObserver: NSObjectProtocol?
+
+    // Which input to hear ("" = whatever the Mac is set to) and which of its channels.
+    @Published var inputDeviceUID: String = UserDefaults.standard.string(forKey: "speechInputDeviceUID") ?? "" {
+        didSet {
+            guard oldValue != inputDeviceUID else { return }
+            UserDefaults.standard.set(inputDeviceUID, forKey: "speechInputDeviceUID")
+            inputChannel = 0
+            restartIfWanted()
+        }
+    }
+    @Published var inputChannel: Int = UserDefaults.standard.integer(forKey: "speechInputChannel") {
+        didSet {
+            guard oldValue != inputChannel else { return }
+            UserDefaults.standard.set(inputChannel, forKey: "speechInputChannel")
+            restartIfWanted()
+        }
+    }
+    var wantsListening: Bool { desiredListening }
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var lastFiredReference: String? = nil
@@ -44,7 +71,7 @@ final class SpeechScriptureListener: ObservableObject {
     // model hiccup) with no real problem to fix; when that happens while `desiredListening` is
     // still true, the engine restarts itself automatically instead of silently going quiet and
     // leaving the operator to notice "LISTENING OFF" and restart it by hand mid-sermon.
-    private var desiredListening = false
+    @Published private var desiredListening = false
     private var restartWorkItem: DispatchWorkItem?
 
     // Book code -> every spoken form we should recognize (longest form first isn't required;
@@ -188,7 +215,23 @@ final class SpeechScriptureListener: ObservableObject {
             pendingTens = nil
         }
 
+        var afterHundred = false
         for token in tokens {
+            if token == "hundred" {
+                flushTens()
+                if let last = results.last, last < 10 {
+                    results[results.count - 1] = last * 100
+                    afterHundred = true
+                }
+                continue
+            }
+            if afterHundred {
+                if token == "and" { continue }
+                if let tens = tensWords[token] { results[results.count - 1] += tens; continue }
+                if let ones = onesWords[token] { results[results.count - 1] += ones; afterHundred = false; continue }
+                if let digits = Int(token), digits < 100, results[results.count - 1] % 100 != 0 { results.append(digits); afterHundred = false; continue }
+                afterHundred = false
+            }
             if let digitValue = Int(token) {
                 flushTens()
                 results.append(digitValue)
@@ -262,11 +305,52 @@ final class SpeechScriptureListener: ObservableObject {
         }
     }
 
-    private static func numbersAfterMatch(_ rest: Substring) -> (chapter: Int, verse: Int)? {
-        let numbers = extractNumbers(from: String(rest))
-        if numbers.count >= 2 { return (numbers[0], numbers[1]) }
-        if numbers.count == 1, let split = splitMergedNumber(numbers[0]) { return split }
+    // Chapters per book, used to tell "Psalm 23" (a chapter) from "John 316" (3:16 run together).
+    private static let chapterCounts: [String: Int] = [
+        "GEN": 50, "EXO": 40, "LEV": 27, "NUM": 36, "DEU": 34, "JOS": 24, "JDG": 21, "RUT": 4,
+        "1SA": 31, "2SA": 24, "1KI": 22, "2KI": 25, "1CH": 29, "2CH": 36, "EZR": 10, "NEH": 13,
+        "EST": 10, "JOB": 42, "PSA": 150, "PRO": 31, "ECC": 12, "SNG": 8, "ISA": 66, "JER": 52,
+        "LAM": 5, "EZK": 48, "DAN": 12, "HOS": 14, "JOL": 3, "AMO": 9, "OBA": 1, "JON": 4,
+        "MIC": 7, "NAM": 3, "HAB": 3, "ZEP": 3, "HAG": 2, "ZEC": 14, "MAL": 4, "MAT": 28,
+        "MRK": 16, "LUK": 24, "JHN": 21, "ACT": 28, "ROM": 16, "1CO": 16, "2CO": 13, "GAL": 6,
+        "EPH": 6, "PHP": 4, "COL": 4, "1TH": 5, "2TH": 3, "1TI": 6, "2TI": 4, "TIT": 3,
+        "PHM": 1, "HEB": 13, "JAS": 5, "1PE": 5, "2PE": 3, "1JN": 5, "2JN": 1, "3JN": 1,
+        "JUD": 1, "REV": 22
+    ]
+
+    // Only the numbers that directly follow the book name count; "Psalm 23, we have 5 points"
+    // must not read as 23:5.
+    private static func numbersAfterMatch(_ rest: Substring, code: String) -> (chapter: Int, verse: Int, chapterOnly: Bool)? {
+        let fillers: Set<String> = ["and", "from", "the"]
+        var run: [String] = []
+        for token in rest.split(separator: " ").map(String.init) {
+            if Int(token) != nil || onesWords[token] != nil || tensWords[token] != nil || token == "hundred" {
+                run.append(token)
+            } else if !fillers.contains(token) {
+                break
+            }
+        }
+        let numbers = extractNumbers(from: run.joined(separator: " "))
+        guard let first = numbers.first, first > 0 else { return nil }
+        let chapters = chapterCounts[code] ?? 150
+        if numbers.count >= 2 { return (first, numbers[1], false) }
+        if chapters == 1 { return (1, first, false) }
+        if first <= chapters { return (first, 1, true) }
+        if let split = splitMergedNumber(first), split.chapter <= chapters {
+            return (split.chapter, split.verse, false)
+        }
         return nil
+    }
+
+    private static func normalize(_ text: String) -> String {
+        var normalized = text.lowercased()
+        for word in ["chapter", "verses", "verse"] {
+            normalized = normalized.replacingOccurrences(of: word, with: " ")
+        }
+        for mark in [":", "-", ".", ",", ";", "!", "?"] {
+            normalized = normalized.replacingOccurrences(of: mark, with: " ")
+        }
+        return normalized
     }
 
     // The words in a heard phrase that come before any number — i.e. the part that's supposed
@@ -287,47 +371,51 @@ final class SpeechScriptureListener: ObservableObject {
     }
 
     static func parseSpokenReference(_ text: String, learnedPhrases: [String: String] = [:]) -> SpokenReference? {
-        var normalized = text.lowercased()
-        normalized = normalized.replacingOccurrences(of: "chapter", with: " ")
-        normalized = normalized.replacingOccurrences(of: "verse", with: " ")
-        normalized = normalized.replacingOccurrences(of: ":", with: " ")
-        normalized = normalized.replacingOccurrences(of: "-", with: " ")
+        let normalized = normalize(text)
 
-        // Confirmed corrections first (exact phrase this operator already taught us), then the
-        // built-in aliases — both are exact substring matches, so longer/more-specific phrases
-        // are tried first to avoid a short phrase matching inside a longer one by accident.
         var candidates = sortedAliases
         for (phrase, code) in learnedPhrases {
             guard let name = bookAliases.first(where: { $0.code == code })?.name else { continue }
             candidates.append((form: phrase, code: code, name: name))
         }
-        candidates.sort { $0.form.count > $1.form.count }
 
-        for alias in candidates {
-            guard let range = normalized.range(of: alias.form) else { continue }
-            if let split = numbersAfterMatch(normalized[range.upperBound...]) {
+        // The transcript keeps growing while listening, so the LATEST reference wins. When two
+        // names end at the same place ("john" inside "1 john"), the longer one wins.
+        var best: (reference: SpokenReference, end: String.Index, length: Int)? = nil
+        for alias in candidates where !alias.form.isEmpty {
+            var searchEnd = normalized.endIndex
+            while let range = normalized.range(of: alias.form, options: .backwards, range: normalized.startIndex..<searchEnd) {
+                searchEnd = normalized.index(before: range.upperBound)
+                let startsWord = range.lowerBound == normalized.startIndex || !normalized[normalized.index(before: range.lowerBound)].isLetter
+                let endsWord = range.upperBound == normalized.endIndex || !normalized[range.upperBound].isLetter
+                guard startsWord, endsWord,
+                      let found = numbersAfterMatch(normalized[range.upperBound...], code: alias.code) else { continue }
+                if let current = best,
+                   (current.end, current.length) >= (range.upperBound, alias.form.count) { break }
                 let precedingStart = normalized.index(range.lowerBound, offsetBy: -40, limitedBy: normalized.startIndex) ?? normalized.startIndex
                 let preceding = String(normalized[precedingStart..<range.lowerBound])
-                return SpokenReference(bookCode: alias.code, bookName: alias.name, chapter: split.chapter, verse: split.verse, isPresentationCue: isPresentationCue(precedingText: preceding))
+                let reference = SpokenReference(bookCode: alias.code, bookName: alias.name, chapter: found.chapter, verse: found.verse, isPresentationCue: isPresentationCue(precedingText: preceding), isChapterOnly: found.chapterOnly)
+                best = (reference, range.upperBound, alias.form.count)
+                break
             }
         }
+        if let best { return best.reference }
 
-        // Fuzzy fallback: a near-miss transcription of the book name itself (different accents
-        // commonly produce a one- or two-letter difference rather than a completely different
-        // word), tried over 1- and 2-word windows against every book's known forms.
+        // Fuzzy fallback for a near-miss book name, newest words first.
         let words = normalized.split(separator: " ").map(String.init)
         for windowSize in [1, 2] where words.count >= windowSize {
-            for start in 0...(words.count - windowSize) {
+            for start in (0...(words.count - windowSize)).reversed() {
                 let phrase = words[start..<(start + windowSize)].joined(separator: " ")
                 guard phrase.count >= 3 else { continue }
                 for alias in bookAliases {
                     for form in alias.forms {
                         guard levenshteinDistance(phrase, form) <= fuzzyThreshold(for: form) else { continue }
                         let afterPhrase = words[(start + windowSize)...].joined(separator: " ")
-                        if let split = numbersAfterMatch(Substring(afterPhrase)) {
-                            let preceding = words[max(0, start - 6)..<start].joined(separator: " ")
-                            return SpokenReference(bookCode: alias.code, bookName: alias.name, chapter: split.chapter, verse: split.verse, isPresentationCue: isPresentationCue(precedingText: preceding))
-                        }
+                        guard let found = numbersAfterMatch(Substring(afterPhrase), code: alias.code) else { continue }
+                        // A guessed book plus one small number ("make 3") is too weak to act on.
+                        if found.chapterOnly && found.chapter < 10 { continue }
+                        let preceding = words[max(0, start - 6)..<start].joined(separator: " ")
+                        return SpokenReference(bookCode: alias.code, bookName: alias.name, chapter: found.chapter, verse: found.verse, isPresentationCue: isPresentationCue(precedingText: preceding), isChapterOnly: found.chapterOnly)
                     }
                 }
             }
@@ -350,17 +438,46 @@ final class SpeechScriptureListener: ObservableObject {
         desiredListening = true
         restartWorkItem?.cancel()
         restartWorkItem = nil
+        errorMessage = nil
+        failureCount = 0
         beginListening()
+    }
+
+    private func restartIfWanted() {
+        guard desiredListening else { return }
+        teardownAudio()
+        errorMessage = nil
+        scheduleRestart(after: 0.3)
+    }
+
+    private func scheduleRestart(after delay: Double) {
+        restartWorkItem?.cancel()
+        let restart = DispatchWorkItem { [weak self] in
+            guard let self, self.desiredListening else { return }
+            self.beginListening()
+        }
+        restartWorkItem = restart
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: restart)
     }
 
     private func beginListening() {
         guard !isListening else { return }
         guard let recognizer, recognizer.isAvailable else {
-            errorMessage = "Speech recognizer is unavailable right now."
+            errorMessage = "Speech recognizer is unavailable right now. Retrying..."
+            scheduleRestart(after: 3)
             return
         }
 
-        errorMessage = nil
+        var device = AudioInputs.defaultDevice()
+        if !inputDeviceUID.isEmpty {
+            // Never fall back to another microphone without saying so.
+            guard let chosen = AudioInputs.all().first(where: { $0.uid == inputDeviceUID }) else {
+                errorMessage = "The chosen audio input isn't connected. Reconnect it or pick another."
+                scheduleRestart(after: 3)
+                return
+            }
+            device = chosen
+        }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         // .dictation biases the recognizer toward literal word-for-word transcription rather
@@ -380,17 +497,29 @@ final class SpeechScriptureListener: ObservableObject {
         req.contextualStrings = Self.contextualVocabulary + Array(learnedPhrases.keys)
         request = req
 
+        audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
-        // Apple's voice-processing I/O path — the same acoustic echo cancellation, noise
-        // suppression and automatic gain control VoIP apps use — measurably helps in a church
-        // room with background music, congregational singing, and PA/monitor reverberation.
-        // Best-effort: some audio interfaces don't support it, and recognition still works
-        // fine without it, just less robustly in heavy noise.
-        try? inputNode.setVoiceProcessingEnabled(true)
+        if !inputDeviceUID.isEmpty, var deviceID = device?.id, let unit = inputNode.audioUnit {
+            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                              &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if status != noErr {
+                errorMessage = "Couldn't switch to that audio input. Retrying..."
+                scheduleRestart(after: 3)
+                return
+            }
+        }
+        // Apple's voice processing is deliberately left off: switching it on reconfigures the
+        // audio devices, which stops the engine and restarts listening over and over.
         let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            errorMessage = "That audio input isn't delivering sound. Retrying..."
+            scheduleRestart(after: 3)
+            return
+        }
+        let channel = device?.isRoomMic == true ? 0 : inputChannel
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req] buffer, _ in
-            req?.append(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak req] buffer, _ in
+            req?.append(singleChannelCopy(of: buffer, channel: channel) ?? buffer)
         }
 
         audioEngine.prepare()
@@ -398,20 +527,36 @@ final class SpeechScriptureListener: ObservableObject {
             try audioEngine.start()
         } catch {
             errorMessage = "Couldn't start the audio engine: \(error.localizedDescription)"
-            try? inputNode.setVoiceProcessingEnabled(false)
+            inputNode.removeTap(onBus: 0)
+            scheduleRestart(after: 3)
             return
         }
 
         isListening = true
+        if failureCount == 0 { errorMessage = nil }
+        let session = generation
+
+        // Unplugging or reconfiguring a device stops the engine without any recognizer error.
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, session == self.generation, !self.audioEngine.isRunning else { return }
+                self.restartIfWanted()
+            }
+        }
 
         task = recognizer.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             Task { @MainActor in
+                guard session == self.generation else { return }
                 if let result {
+                    self.failureCount = 0
+                    self.errorMessage = nil
                     let text = result.bestTranscription.formattedString
                     self.lastHeardText = text
                     if let reference = Self.parseSpokenReference(text, learnedPhrases: self.learnedPhrases) {
-                        let key = "\(reference.bookCode)-\(reference.chapter)-\(reference.verse)"
+                        let key = "\(reference.bookCode)-\(reference.chapter)-\(reference.verse)-\(reference.isPresentationCue)"
                         if key != self.lastFiredReference {
                             self.lastFiredReference = key
                             self.lastRecognizedReference = reference
@@ -421,56 +566,61 @@ final class SpeechScriptureListener: ObservableObject {
 
                     self.settleWorkItem?.cancel()
                     let workItem = DispatchWorkItem { [weak self] in
-                        guard let self, self.isListening else { return }
+                        guard let self, self.desiredListening else { return }
                         self.onUtteranceSettled?(text)
                     }
                     self.settleWorkItem = workItem
-                    // Shortened from 1.2s — still enough of a pause to avoid firing on a
-                    // mid-sentence breath, but noticeably snappier for an indirect quotation
-                    // like "For God so loved the world" than the old delay.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: workItem)
                 }
-                if error != nil {
-                    self.handleRecognitionError()
+                if let error {
+                    self.handleRecognitionError(error)
+                } else if result?.isFinal == true {
+                    // The task is over even though nothing failed; start the next one.
+                    self.teardownAudio(keepPendingUtterance: true)
+                    if self.desiredListening { self.scheduleRestart(after: 0.2) }
                 }
             }
         }
     }
 
-    // The operator never asked to stop — a mid-session recognizer error (e.g. a silence
-    // timeout, or an audio route change from a Bluetooth mic dropping) is usually transient,
-    // so pick listening back up automatically rather than leaving it off until someone
-    // notices and clicks Start again.
-    private func handleRecognitionError() {
+    // Recognition errors are usually passing ones, so listening restarts by itself. Silence is
+    // normal; anything else that keeps happening is shown to the operator.
+    private func handleRecognitionError(_ error: Error) {
         teardownAudio()
         guard desiredListening else { return }
-        let restart = DispatchWorkItem { [weak self] in
-            guard let self, self.desiredListening else { return }
-            self.beginListening()
+        if (error as NSError).code != 1110 {   // 1110 = no speech detected
+            failureCount += 1
+            if failureCount >= 3 {
+                errorMessage = "Listening keeps failing: \(error.localizedDescription). Check that Dictation is on in System Settings > Keyboard."
+            }
         }
-        restartWorkItem = restart
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: restart)
+        scheduleRestart(after: failureCount >= 3 ? 5 : 1)
     }
 
     func stop() {
         desiredListening = false
         restartWorkItem?.cancel()
         restartWorkItem = nil
+        errorMessage = nil
         teardownAudio()
     }
 
-    private func teardownAudio() {
+    private func teardownAudio(keepPendingUtterance: Bool = false) {
         guard isListening else { return }
+        generation += 1
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
         audioEngine.stop()
         audioEngine.inputNode.removeTap(onBus: 0)
-        try? audioEngine.inputNode.setVoiceProcessingEnabled(false)
         request?.endAudio()
         task?.cancel()
         task = nil
         request = nil
         isListening = false
         lastFiredReference = nil
-        settleWorkItem?.cancel()
-        settleWorkItem = nil
+        if !keepPendingUtterance {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+        }
     }
 }
