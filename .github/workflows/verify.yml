@@ -1,7 +1,0 @@
-on: {push: {branches: [verify-build]}}
-jobs:
-  sweep:
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - run: swiftc -o /tmp/cases Sources/EasyWorshipClone/SpeechScriptureListener.swift Sources/EasyWorshipClone/AudioInput.swift Tests-ci/main.swift && /tmp/cases
