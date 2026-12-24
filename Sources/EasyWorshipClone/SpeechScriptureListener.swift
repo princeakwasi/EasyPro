@@ -35,6 +35,8 @@ final class SpeechScriptureListener: ObservableObject {
     // for contextual/phrase-based Scripture search (no explicit reference recognized), which
     // needs a settled utterance rather than a firehose of partial-result updates.
     var onUtteranceSettled: ((String) -> Void)?
+    // Fired on every change to the transcript, for matching quotations as they are spoken.
+    var onTranscriptChanged: ((String) -> Void)?
     private var settleWorkItem: DispatchWorkItem?
 
     // Ghanaian and British English first, as they suit Ghanaian speakers better than American.
@@ -636,6 +638,7 @@ final class SpeechScriptureListener: ObservableObject {
                     self.errorMessage = nil
                     let text = result.bestTranscription.formattedString
                     self.lastHeardText = text
+                    self.onTranscriptChanged?(text)
                     if let reference = Self.parseSpokenReference(text, learnedPhrases: self.learnedPhrases) {
                         let key = "\(reference.bookCode)-\(reference.chapter)-\(reference.verse)-\(reference.isPresentationCue)"
                         if key != self.lastFiredReference {
