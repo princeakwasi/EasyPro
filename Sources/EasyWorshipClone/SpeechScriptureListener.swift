@@ -406,6 +406,8 @@ final class SpeechScriptureListener: ObservableObject {
 
     private static func normalize(_ text: String) -> String {
         var normalized = text.lowercased()
+        // "Romans" is often heard as "romance".
+        normalized = normalized.replacingOccurrences(of: "\\bromance\\b", with: "romans", options: .regularExpression)
         // The recognizer often writes "1st Corinthians", "one John" or "23rd Psalm".
         normalized = normalized.replacingOccurrences(of: "\\b(\\d+)(st|nd|rd|th)\\b", with: "$1", options: .regularExpression)
         for (word, digit) in [("one", "1"), ("two", "2"), ("three", "3")] {
