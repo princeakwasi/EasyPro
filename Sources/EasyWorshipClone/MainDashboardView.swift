@@ -1197,7 +1197,8 @@ struct MainDashboardView: View {
             bibleLibrary.loadLanguageDefaults()
             Task { await bibleLibrary.installTwiBibles() }
             if selectedTranslationID == nil {
-                selectedTranslationID = bibleLibrary.installed.keys.sorted().first
+                selectedTranslationID = bibleLibrary.defaultTranslationID(forLanguageCode: serviceLanguageCode)
+                    ?? bibleLibrary.installed.keys.sorted().first
             }
             cameraManager.refreshDevices()
             speechListener.onReferenceRecognized = { reference in
@@ -2980,6 +2981,11 @@ struct MainDashboardView: View {
                         set: { newValue in
                             selectedTranslationID = newValue
                             selectedBookID = bibleLibrary.installed[newValue]?.books.first?.id
+                            // Spoken references follow the translation picked here.
+                            if let language = bibleLibrary.installed[newValue]?.translation.languageCode {
+                                serviceLanguageCode = language
+                                bibleLibrary.setDefault(translationID: newValue, forLanguageCode: language)
+                            }
                             selectedChapter = 1
                         }
                     )) {
