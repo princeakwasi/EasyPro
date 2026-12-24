@@ -7,10 +7,12 @@ let cases: [(String, String)] = [
   ("Genesis 45", "GEN 45:1"), ("Matthew 45", "MAT 4:5")
 ]
 var failed = 0
+MainActor.assumeIsolated {
 for (heard, want) in cases {
     let r = SpeechScriptureListener.parseSpokenReference(heard)
     let got = r.map { "\($0.bookCode) \($0.chapter):\($0.verse)" } ?? "nothing"
     if got != want { failed += 1 }
     print("CASE", got == want ? "OK  " : "FAIL", heard, "->", got)
+}
 }
 exit(failed == 0 ? 0 : 1)
