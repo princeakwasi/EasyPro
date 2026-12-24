@@ -37,7 +37,12 @@ final class SpeechScriptureListener: ObservableObject {
     var onUtteranceSettled: ((String) -> Void)?
     private var settleWorkItem: DispatchWorkItem?
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    // Ghanaian and British English first, as they suit Ghanaian speakers better than American.
+    // Only a model that runs on this Mac is chosen; otherwise American English as before.
+    private let recognizer: SFSpeechRecognizer? = ["en-GH", "en-GB"].lazy
+        .compactMap { SFSpeechRecognizer(locale: Locale(identifier: $0)) }
+        .first { $0.supportsOnDeviceRecognition }
+        ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     // A fresh engine per session, so a change of input device always takes effect.
     private var audioEngine = AVAudioEngine()
     // Bumped on every teardown; callbacks from an older session are ignored.
