@@ -597,6 +597,8 @@ struct MainDashboardView: View {
     @State private var verseWordsCache = VerseWordsCache()
     // Set after New/Open Schedule: what is on screen stays until the operator goes live.
     @State private var liveIsDetached = false
+    @State private var lastReferenceAt = Date.distantPast
+    @State private var lastQuotationAt = Date.distantPast
     // Manually opened via the (i) button — separate from whether listening is on, so the
     // status/settings panel is never forced open just because the mic is running.
     @State private var showListeningInfo = false
@@ -1203,6 +1205,9 @@ struct MainDashboardView: View {
             cameraManager.refreshDevices()
             speechListener.onReferenceRecognized = { reference in
                 handleSpokenReference(reference)
+            }
+            speechListener.onTranscriptChanged = { text in
+                handleLiveQuotation(text)
             }
             speechListener.onUtteranceSettled = { text in
                 handleUtteranceSettled(text)
@@ -3211,10 +3216,49 @@ struct MainDashboardView: View {
         return Array(scored.sorted { $0.score > $1.score }.prefix(limit))
     }
 
+    // Runs while the preacher is still speaking: four or five words of a verse in a row are
+    // enough to preview it, without waiting for a pause.
+    private func handleLiveQuotation(_ text: String) {
+        guard !showingPronunciationTraining, Date().timeIntervalSince(lastReferenceAt) > 8 else { return }
+        guard let translationID = activeScriptureTranslationID, let bible = bibleLibrary.installed[translationID] else { return }
+        let cacheKey = "\(bible.translation.id)-\(bible.verses.count)"
+        guard let index = verseWordsCache.quoteIndexes[cacheKey] else {
+            buildQuoteIndex(for: bible, key: cacheKey)
+            return
+        }
+        let found = index.matches(for: text) { significantWords(in: $0).count }
+        guard let first = found.first else { return }
+        lastQuotationAt = Date()
+
+        let best = bible.verses[first]
+        let key = "phrase-\(best.bookId)-\(best.chapter)-\(best.verse)"
+        guard key != lastFiredPhraseKey else { return }
+        lastFiredPhraseKey = key
+        presentDetection(ScriptureDetection(
+            verse: best,
+            alternates: found.dropFirst().prefix(2).map { bible.verses[$0] },
+            matchScore: 1,
+            sourceText: String(text.suffix(160)),
+            isExplicitReference: false
+        ))
+    }
+
+    // Built off the main thread, once per translation.
+    private func buildQuoteIndex(for bible: DownloadedBible, key: String) {
+        guard verseWordsCache.building.insert(key).inserted else { return }
+        let texts = bible.verses.map { $0.text }
+        let cache = verseWordsCache
+        DispatchQueue.global(qos: .userInitiated).async {
+            let index = VerseQuoteIndex(texts: texts)
+            DispatchQueue.main.async { cache.quoteIndexes[key] = index }
+        }
+    }
+
     // The contextual-search fallback for when no explicit reference was recognized at all —
     // fires ~0.6s after the pastor stops talking (see SpeechScriptureListener.onUtteranceSettled).
     private func handleUtteranceSettled(_ text: String) {
-        guard !showingPronunciationTraining else { return }
+        guard !showingPronunciationTraining, Date().timeIntervalSince(lastReferenceAt) > 8,
+              Date().timeIntervalSince(lastQuotationAt) > 4 else { return }
         guard let translationID = activeScriptureTranslationID, let bible = bibleLibrary.installed[translationID] else { return }
         let tail = String(text.suffix(160))
         guard !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -3249,6 +3293,8 @@ struct MainDashboardView: View {
         previewNDISourceName = nil
         previewVerse(detection.verse)
         pendingScriptureDetection = detection
+        // A verse the preacher has just named is not replaced by a word-match guess.
+        if detection.isExplicitReference { lastReferenceAt = Date() }
 
         if scriptureAssistMode == .automatic, detection.isExplicitReference, detection.matchScore >= 0.999 {
             let detectionID = detection.id
@@ -4848,4 +4894,6 @@ struct BibleManagerView: View {
 
 final class VerseWordsCache {
     var words: [String: [Set<String>]] = [:]
+    var quoteIndexes: [String: VerseQuoteIndex] = [:]
+    var building: Set<String> = []
 }
