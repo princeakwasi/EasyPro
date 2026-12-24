@@ -1,0 +1,9 @@
+on: {push: {branches: [verify-build]}}
+jobs:
+  test:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -O -o /tmp/cases Sources/EasyWorshipClone/VerseQuoteIndex.swift Tests-ci/main.swift && /tmp/cases
+      - run: brew install --cask libndi
+      - run: bash package_app.sh
