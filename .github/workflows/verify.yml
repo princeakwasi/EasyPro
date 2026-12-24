@@ -8,7 +8,7 @@ jobs:
       - run: brew install --cask libndi
       - name: Build app and DMG
         run: |
-          ./package_app.sh
+          bash package_app.sh
           mkdir staging && cp -R EasyPro.app staging/ && ln -s /Applications staging/Applications
           rm -f EasyPro-1.0.dmg
           hdiutil create -volname EasyPro -srcfolder staging -ov -format UDZO EasyPro-1.0.dmg
