@@ -1,0 +1,21 @@
+on: {push: {branches: [verify-build]}}
+permissions: {contents: write}
+jobs:
+  dmg:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install --cask libndi
+      - name: Build app and DMG
+        run: |
+          ./package_app.sh
+          mkdir staging && cp -R EasyPro.app staging/ && ln -s /Applications staging/Applications
+          rm -f EasyPro-1.0.dmg
+          hdiutil create -volname EasyPro -srcfolder staging -ov -format UDZO EasyPro-1.0.dmg
+          lipo -info EasyPro.app/Contents/MacOS/EasyPro
+          ls EasyPro.app/Contents/Frameworks EasyPro.app/Contents/Resources
+          codesign --verify --deep EasyPro.app && echo SIGNED-OK
+      - name: Save DMG to branch
+        run: |
+          git config user.name ci && git config user.email ci@users.noreply.github.com
+          git add -f EasyPro-1.0.dmg && git commit -m "Built DMG" && git push origin HEAD:verify-build
