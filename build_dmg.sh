@@ -24,6 +24,9 @@ echo "Preparing DMG staging directory..."
 rm -rf "$STAGING_DIR" "$DMG_NAME" "$TMP_DMG"
 mkdir -p "$STAGING_DIR"
 cp -R "$APP_BUNDLE" "$STAGING_DIR/"
+# The Ga, NIV and NKJV Bibles are for this Mac only, so they are left out of the DMG that gets shared.
+find "$STAGING_DIR/$APP_BUNDLE" \( -name "ga2020-private.json" -o -name "niv2011-private.json" -o -name "nkjv1982-private.json" \) -delete
+codesign --force --deep --sign - --identifier "com.example.EasyPro" "$STAGING_DIR/$APP_BUNDLE"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 echo "Creating writable DMG..."

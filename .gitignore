@@ -6,3 +6,11 @@ _backup_*/
 build_log.txt
 .DS_Store
 .claude/
+
+# Private Bible, never upload
+ga2020-private.json
+Ga 2020.json
+niv2011-private.json
+nkjv1982-private.json
+NIV2011.exe
+NKJV1982.exe
