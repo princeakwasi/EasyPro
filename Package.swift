@@ -23,7 +23,12 @@ let package = Package(
             dependencies: ["CNDI"],
             path: "Sources/EasyWorshipClone",
             resources: [
-                .copy("Resources/kjv.json")
+                .copy("Resources/kjv.json"),
+                // Private copy, not on GitHub: © Bible Society of Ghana.
+                .copy("Resources/ga2020-private.json"),
+                // Private copies, not on GitHub: © Biblica (NIV) and © Thomas Nelson (NKJV).
+                .copy("Resources/niv2011-private.json"),
+                .copy("Resources/nkjv1982-private.json")
             ],
             linkerSettings: [
                 .unsafeFlags([

@@ -213,7 +213,7 @@ final class BibleLibrary: ObservableObject {
     }
 
     private let baseURL = URL(string: "https://bible-api.com")!
-    private let bundledIdentifiers: Set<String> = ["kjv"]
+    private let bundledIdentifiers: Set<String> = ["kjv", "ga2020-private", "niv2011-private", "nkjv1982-private"]
 
     func isBundled(_ identifier: String) -> Bool {
         bundledIdentifiers.contains(identifier)
